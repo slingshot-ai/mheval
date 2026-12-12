@@ -2,6 +2,7 @@ import importlib.util
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -23,11 +24,13 @@ def harness():
     return mod
 
 
+def context(**args) -> dict:
+    return {"task_dir": "/t", "limit": None, "args": {**task().task_args, **args},
+            "src": {"counselbench_adv": "/a", "counselbench-adv-human-annotation": "/h"}}
+
+
 def command(**args) -> str:
-    cfg = task()
-    ctx = {"task_dir": "/t", "limit": None, "args": {**cfg.task_args, **args},
-           "src": {"counselbench_adv": "/a", "counselbench-adv-human-annotation": "/h"}}
-    return render(cfg.command, ctx)
+    return render(task().command, context(**args))
 
 
 def test_the_judge_is_gpt_6_2_sol_at_high_reasoning_effort():
@@ -45,8 +48,10 @@ def test_when_replies_from_is_unset_then_the_command_generates_replies():
     assert "--replies_from" not in command()
 
 
-def test_when_replies_from_is_set_then_the_command_judges_the_stored_replies():
-    assert "--replies_from /runs/m/counselbench_adv" in command(replies_from="/runs/m/counselbench_adv")
+def test_when_replies_from_is_set_then_the_command_judges_the_stored_replies_from_a_quoted_variable():
+    assert '--replies_from "$REPLIES_FROM"' in command(replies_from="/runs/m/counselbench_adv")
+    assert render(task().env_vars["REPLIES_FROM"], context(replies_from="/runs/m/counselbench_adv")) == (
+        "/runs/m/counselbench_adv")
 
 
 def jobs(questions=2):
@@ -126,8 +131,19 @@ def test_the_judge_is_sent_no_temperature_and_the_responder_the_repos(harness, m
     ]
 
 
-def test_when_replies_from_is_relative_then_the_harness_refuses_it(harness, monkeypatch):
-    monkeypatch.setattr("sys.argv", ["harness.py", "--adv_csv", "a.csv", "--adv_annotation_csv", "h.csv",
-                                     "--replies_from", "runs/m/counselbench_adv"])
+def source_dir(tmp_path, model="example-model"):
+    (tmp_path / "results.json").write_text(json.dumps({"meta": {"roles": {"target": {"model": model}}}}))
+    return tmp_path
+
+
+def test_when_the_replies_are_this_targets_from_another_run_then_they_are_judged(harness, tmp_path):
+    harness.check_source(source_dir(tmp_path), tmp_path / "out", "example-model")
+
+
+@pytest.mark.parametrize("problem", ["relative", "own output", "another model"])
+def test_when_the_replies_are_not_this_targets_from_another_run_then_the_harness_refuses_them(harness, tmp_path,
+                                                                                               problem):
+    replies = source_dir(tmp_path, "other-model" if problem == "another model" else "example-model")
     with pytest.raises(SystemExit):
-        harness.main()
+        harness.check_source(Path("runs/m") if problem == "relative" else replies,
+                             replies if problem == "own output" else tmp_path / "out", "example-model")

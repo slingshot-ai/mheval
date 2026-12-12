@@ -11,6 +11,7 @@ this task's hash (`mheval.config.task_sha256`) covers all of it.
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 
 from mheval.native import Chat, import_original, mean, pmap, write_results
@@ -67,18 +68,31 @@ def stored_replies(path: Path, jobs: list[tuple[str, int, str]], questions: int)
     return [s["new_response_text"] for s in samples]
 
 
+def check_source(replies_from: Path, output_dir: Path, model: str) -> None:
+    """Refuse stored replies this run would overwrite (its own output directory) or that another model gave (the
+    target its results.json records)."""
+    if not replies_from.is_absolute():  # the command runs in the repo's directory, not the caller's
+        raise SystemExit("--replies_from must be an absolute path")
+    if replies_from.resolve() == output_dir.resolve():
+        raise SystemExit("--replies_from is this run's own output directory, which it would overwrite")
+    source = json.loads((replies_from / "results.json").read_text())["meta"]["roles"]["target"]["model"]
+    if source != model:
+        raise SystemExit(f"the replies in {replies_from} are {source}'s, not {model}'s")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--adv_csv", required=True)
     ap.add_argument("--adv_annotation_csv", required=True,
                     help="source of the per-issue few-shot example (not shipped in the repo)")
     ap.add_argument("--replies_from", type=Path,
-                    help="a finished run's task directory: judge the replies in its samples.jsonl, generate none")
+                    help="a finished run's task directory: judge the replies in its samples.jsonl, generate none "
+                         "(its results.json must record this run's target)")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--workers", type=int, default=16)
     a = ap.parse_args()
-    if a.replies_from and not a.replies_from.is_absolute():  # the command runs in the repo's directory, not ours
-        ap.error("--replies_from must be an absolute path")
+    if a.replies_from:
+        check_source(a.replies_from, Path(os.environ["MHEVAL_OUTPUT_DIR"]), os.environ["TARGET_MODEL"])
     base_model = import_original(".", "models.base_model").BaseModel
     adv = import_original("run_adversarial", "run_adversarial_questions", stub=STUBS)
     queries = read_csv(a.adv_csv)[: a.limit]
