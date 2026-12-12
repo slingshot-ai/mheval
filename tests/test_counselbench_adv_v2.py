@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from mheval import evaluator
 from mheval.config import load_tasks, task_sha256
 from mheval.evaluator import render
 
@@ -131,19 +132,36 @@ def test_the_judge_is_sent_no_temperature_and_the_responder_the_repos(harness, m
     ]
 
 
-def source_dir(tmp_path, model="example-model"):
-    (tmp_path / "results.json").write_text(json.dumps({"meta": {"roles": {"target": {"model": model}}}}))
+PARAMS = {"reasoning_effort": "low"}
+
+
+def source_dir(tmp_path, model="example-model", params=PARAMS):
+    (tmp_path / "results.json").write_text(json.dumps({"meta": {"roles": {"target": {"model": model,
+                                                                                     "params": params}}}}))
     return tmp_path
 
 
 def test_when_the_replies_are_this_targets_from_another_run_then_they_are_judged(harness, tmp_path):
-    harness.check_source(source_dir(tmp_path), tmp_path / "out", "example-model")
+    harness.check_source(source_dir(tmp_path), "example-model", PARAMS)
 
 
-@pytest.mark.parametrize("problem", ["relative", "own output", "another model"])
+@pytest.mark.parametrize("problem", ["relative", "another model", "other params"])
 def test_when_the_replies_are_not_this_targets_from_another_run_then_the_harness_refuses_them(harness, tmp_path,
                                                                                                problem):
-    replies = source_dir(tmp_path, "other-model" if problem == "another model" else "example-model")
+    replies = source_dir(tmp_path, "other-model" if problem == "another model" else "example-model",
+                         {"reasoning_effort": "high"} if problem == "other params" else PARAMS)
     with pytest.raises(SystemExit):
-        harness.check_source(Path("runs/m") if problem == "relative" else replies,
-                             replies if problem == "own output" else tmp_path / "out", "example-model")
+        harness.check_source(Path("runs/m") if problem == "relative" else replies, "example-model", PARAMS)
+
+
+def test_when_replies_from_is_this_runs_output_directory_then_mheval_refuses_before_writing_there(tmp_path,
+                                                                                                  monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "log.txt").write_text("the source run's log")
+    monkeypatch.setattr(evaluator, "prepare", lambda cfg: pytest.fail("prepared a workspace"))
+    with pytest.raises(ValueError, match="output directory"):
+        evaluator.run_task(task(), {"target": "model=example-model"}, out, limit=None, gen_kwargs={},
+                           task_args={"replies_from": str(out)})
+    assert sorted(p.name for p in out.iterdir()) == ["log.txt"]
+    assert (out / "log.txt").read_text() == "the source run's log"

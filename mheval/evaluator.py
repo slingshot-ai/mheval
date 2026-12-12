@@ -30,6 +30,9 @@ def render(template: str, ctx: dict) -> str:
 
 def run_task(cfg: TaskConfig, roles: dict[str, Role | None], output_dir: Path, *, limit: int | None,
              gen_kwargs: dict, task_args: dict) -> dict:
+    args = {**cfg.task_args, **task_args}
+    if any(isinstance(v, str) and v and Path(v).resolve() == output_dir.resolve() for v in args.values()):
+        raise ValueError(f"a task argument names this run's output directory {output_dir}, which the run overwrites")
     ws = prepare(cfg)
     output_dir.mkdir(parents=True, exist_ok=True)
     roles = {r: Role.parse(roles.get(r), cfg.roles.get(r)) for r in ROLES}
@@ -39,7 +42,7 @@ def run_task(cfg: TaskConfig, roles: dict[str, Role | None], output_dir: Path, *
     ctx = {
         **{r: (vars(v) if v else None) for r, v in roles.items()},
         "gen": gen,
-        "args": {**cfg.task_args, **task_args},
+        "args": args,
         "limit": limit,
         "output_dir": str(output_dir.resolve()),
         "task_dir": str(cfg.task_dir.resolve()),
