@@ -154,14 +154,16 @@ def test_when_the_replies_are_not_this_targets_from_another_run_then_the_harness
         harness.check_source(Path("runs/m") if problem == "relative" else replies, "example-model", PARAMS)
 
 
+@pytest.mark.parametrize("as_path", [False, True])
 def test_when_replies_from_is_this_runs_output_directory_then_mheval_refuses_before_writing_there(tmp_path,
-                                                                                                  monkeypatch):
+                                                                                                  monkeypatch,
+                                                                                                  as_path):
     out = tmp_path / "out"
     out.mkdir()
     (out / "log.txt").write_text("the source run's log")
     monkeypatch.setattr(evaluator, "prepare", lambda cfg: pytest.fail("prepared a workspace"))
     with pytest.raises(ValueError, match="output directory"):
         evaluator.run_task(task(), {"target": "model=example-model"}, out, limit=None, gen_kwargs={},
-                           task_args={"replies_from": str(out)})
+                           task_args={"replies_from": out if as_path else str(out)})
     assert sorted(p.name for p in out.iterdir()) == ["log.txt"]
     assert (out / "log.txt").read_text() == "the source run's log"

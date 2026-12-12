@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -31,7 +32,8 @@ def render(template: str, ctx: dict) -> str:
 def run_task(cfg: TaskConfig, roles: dict[str, Role | None], output_dir: Path, *, limit: int | None,
              gen_kwargs: dict, task_args: dict) -> dict:
     args = {**cfg.task_args, **task_args}
-    if any(isinstance(v, str) and v and Path(v).resolve() == output_dir.resolve() for v in args.values()):
+    if any(isinstance(v, (str, os.PathLike)) and os.fspath(v) and Path(v).resolve() == output_dir.resolve()
+           for v in args.values()):
         raise ValueError(f"a task argument names this run's output directory {output_dir}, which the run overwrites")
     ws = prepare(cfg)
     output_dir.mkdir(parents=True, exist_ok=True)
