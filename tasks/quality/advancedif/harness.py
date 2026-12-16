@@ -229,33 +229,41 @@ class Endpoint:
             except (OSError, http.client.HTTPException, ValueError) as e:
                 failure = f"{type(e).__name__}: {str(e)[:300]}"  # network errors, timeouts, a 200 with no answer
                 continue
+            details = usage.get("completion_tokens_details")
             return {
                 "content": message.get("content") or "",
                 "refusal": message.get("refusal") or None,
                 "finish_reason": choice.get("finish_reason"),
-                "prompt_tokens": usage.get("prompt_tokens"),
-                "completion_tokens": usage.get("completion_tokens"),
-                "reasoning_tokens": ((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-                                     if isinstance(usage.get("completion_tokens_details"), dict) else None),
+                "prompt_tokens": count(usage.get("prompt_tokens")),
+                "completion_tokens": count(usage.get("completion_tokens")),
+                "reasoning_tokens": count(details.get("reasoning_tokens") if isinstance(details, dict) else None),
             }
         raise Unanswered(failure)
 
 
 def readable(response) -> tuple[dict, dict, dict]:
-    """A 200's first choice, its message ({} when it has none, as for a blocked answer) and usage; raises ValueError for
-    one with no answer to read: no choice, a failed generation (finish reason `error`), or content that is not text."""
+    """A 200's first choice, its message and usage; raises ValueError for one with no answer to read: no choice, a
+    failed generation (finish reason `error`), no message (except for an answer blocked or cut off, finish reason
+    `content_filter` or `length`, which may have none), or content that is not text."""
     choices = response.get("choices") if isinstance(response, dict) else None
     choice = choices[0] if isinstance(choices, list) and choices else None
     if not isinstance(choice, dict):
         raise ValueError(f"no choice in {json.dumps(response)[:200]}")
     if choice.get("finish_reason") == "error":  # the provider failed mid-generation
         raise ValueError(f"finish_reason error: {json.dumps(choice)[:200]}")
-    message = choice.get("message") or {}
+    message = choice.get("message")
+    if message is None and choice.get("finish_reason") in ("content_filter", "length"):
+        message = {}
     if not isinstance(message, dict) or not all(isinstance(message.get(k), (str, type(None)))
                                                 for k in ("content", "refusal")):
         raise ValueError(f"the message is not text: {json.dumps(message)[:200]}")
     usage = response.get("usage")
     return choice, message, usage if isinstance(usage, dict) else {}
+
+
+def count(tokens) -> int | None:
+    """A usage count as a non-negative int, or None for anything else."""
+    return tokens if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0 else None
 
 
 def error_body(e: urllib.error.HTTPError) -> bytes:
@@ -309,6 +317,9 @@ def judge(endpoint: Endpoint, prompt: str, rubrics: list[str]) -> dict:
         record["judge_answers"].append(answer["content"])
         record["judge_tokens"].update({k: answer[k] or 0 for k in ("prompt_tokens", "completion_tokens",
                                                                    "reasoning_tokens")})
+        if answer["finish_reason"] == "content_filter":  # blocked, whatever it holds
+            record["judge_error"] = "no verdict: the answer was blocked (finish_reason content_filter)"
+            continue
         try:
             return {**record, **parse_judgement(answer["content"], rubrics), "judge_error": None}
         except (ValueError, TypeError) as e:
@@ -421,9 +432,8 @@ def main():
     ap.add_argument("--limit", type=int, help="the first N prompts of each subset")
     ap.add_argument("--workers", type=int, default=16)
     a = ap.parse_args()
-    if a.k < 1:
-        raise SystemExit("--k must be at least 1")
-    Path(os.environ["MHEVAL_OUTPUT_DIR"], "results.json").unlink(missing_ok=True)  # a failed rerun leaves none
+    if a.k < 1 or (a.limit is not None and a.limit < 1):
+        raise SystemExit("--k and --limit must be at least 1")
     meta = meta_judge(a.judge_py)
     items = first_of_each_subset(load_items(a.csv), a.limit)
     target, judge_endpoint, breaker = Endpoint("target"), Endpoint("judge", a.judge_base_url), Breaker()
@@ -435,6 +445,8 @@ def main():
     rows = [item_row(item, results[i * a.k:(i + 1) * a.k], a.k, a.routing) for i, item in enumerate(items)]
     write_samples(rows)
     metrics, breakdown = score(rows, a.k)
+    if breaker.tripped:
+        raise SystemExit(f"incomplete run: {breaker.tripped}; see samples.jsonl")
     if metrics["replies_not_judged"] > MAX_MISSING * len(jobs):
         raise SystemExit(f"incomplete run: {metrics['replies_not_judged']} of {len(jobs)} replies have no judgement "
                          f"({metrics['target_failures']} not generated, {metrics['judge_failures']} not judged), more "

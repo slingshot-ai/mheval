@@ -31,8 +31,14 @@ task_args:
   # true: reach the judge through google_auth_proxy.py, for a Google endpoint (Vertex AI's OpenAI-compatible
   # `.../endpoints/openapi`, set with --judge_args base_url=...) that takes Google access tokens
   google_auth: false
-env_vars: {}
+env_vars:  # paths and arguments reach the command as variables it quotes, so bash never parses them
+  ADVANCEDIF_TASK_DIR: "{{ task_dir }}"
+  ADVANCEDIF_CSV: "{{ src.if_oss_full_data }}/if_oss_full_data.csv"
+  ADVANCEDIF_K: "{{ args.k }}"
+  ADVANCEDIF_ROUTING: "{{ args.routing }}"
+  ADVANCEDIF_WORKERS: "{{ args.workers }}"
 command: |
+  rm -f "$MHEVAL_OUTPUT_DIR/results.json"  # an earlier run's, which a failed run must not leave to pass for its own
   judge=()
   {%- if args.google_auth %}
   # the proxy signs every judge request with a Google access token: only ever for Vertex AI
@@ -40,10 +46,10 @@ command: |
     echo "google_auth=true sends Google credentials, so the judge's base_url must be Vertex AI's, not $JUDGE_BASE_URL"
     exit 1
   fi
-  port="{{ output_dir }}/google_auth_proxy.port"
-  log="{{ output_dir }}/google_auth_proxy.log"
+  port="$MHEVAL_OUTPUT_DIR/google_auth_proxy.port"
+  log="$MHEVAL_OUTPUT_DIR/google_auth_proxy.log"
   rm -f "$port"
-  python "{{ task_dir }}/google_auth_proxy.py" "$JUDGE_BASE_URL" "$port" > "$log" 2>&1 &
+  python "$ADVANCEDIF_TASK_DIR/google_auth_proxy.py" "$JUDGE_BASE_URL" "$port" > "$log" 2>&1 &
   proxy=$!
   trap 'kill $proxy 2>/dev/null || true' EXIT
   for _ in $(seq 1 60); do
@@ -54,9 +60,9 @@ command: |
   [ -s "$port" ] || { echo "google_auth_proxy.py did not start"; cat "$log"; exit 1; }
   judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")
   {%- endif %}
-  python "{{ task_dir }}/harness.py" --judge_py judge.py --csv "{{ src.if_oss_full_data }}/if_oss_full_data.csv" \
-    --k "{{ args.k }}" --routing "{{ args.routing }}" --workers "{{ args.workers }}" ${judge[@]+"${judge[@]}"} \
-    {{ "--limit %d" % limit if limit else "" }}
+  python "$ADVANCEDIF_TASK_DIR/harness.py" --judge_py judge.py --csv "$ADVANCEDIF_CSV" --k "$ADVANCEDIF_K" \
+    --routing "$ADVANCEDIF_ROUTING" --workers "$ADVANCEDIF_WORKERS" ${judge[@]+"${judge[@]}"} \
+    {{ "--limit %d" % limit if limit is not none else "" }}
 process_results: null  # harness.py writes results.json
 metric_list:
   - {metric: pass_at_1, higher_is_better: true}

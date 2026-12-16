@@ -32,9 +32,16 @@ def no_backoff(harness, monkeypatch):
     monkeypatch.setattr(harness.time, "sleep", lambda s: None)
 
 
-def command(limit=None, task_dir="/t", **args) -> str:
-    return render(task().command, {"task_dir": task_dir, "output_dir": "/o", "limit": limit,
-                                   "args": {**task().task_args, **args}, "src": {"if_oss_full_data": "/d"}})
+def command(limit=None, task_dir="/t", **args) -> tuple[str, dict]:
+    """The rendered command and the variables it gets from `env_vars`, as the evaluator renders them."""
+    ctx = {"task_dir": task_dir, "output_dir": "/o", "limit": limit, "args": {**task().task_args, **args},
+           "src": {"if_oss_full_data": "/d"}}
+    return render(task().command, ctx), {k: render(str(v), ctx) for k, v in task().env_vars.items()}
+
+
+def run_command(script, env, output_dir, **more):
+    return subprocess.run(["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True,
+                          env={**env, "MHEVAL_OUTPUT_DIR": str(output_dir), "PATH": "/usr/bin:/bin", **more})
 
 
 def test_the_judge_is_gemini_3_5_flash_at_its_defaults_with_two_replies_per_prompt_and_literal_routing():
@@ -50,22 +57,21 @@ def test_it_has_its_own_folder_and_its_own_copy_of_the_google_auth_proxy():
     assert ours.read_text().split('"""')[2] == theirs.read_text().split('"""')[2]  # the same code below the docstring
 
 
-def test_when_google_auth_is_off_then_the_harness_calls_the_judge_role_directly(tmp_path):
+def test_when_google_auth_is_off_then_the_harness_calls_the_judge_role_directly_with_its_paths_unparsed(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "python").write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')  # prints each argument it gets
     (bin_dir / "python").chmod(0o755)
-    run = subprocess.run(["bash", "-euo", "pipefail", "-c", command(task_dir="/a dir")],
-                         env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, capture_output=True, text=True, check=True)
-    assert run.stdout.splitlines() == ["/a dir/harness.py", "--judge_py", "judge.py",
+    run = run_command(*command(task_dir="/a $dir"), tmp_path, PATH=f"{bin_dir}:/usr/bin:/bin")
+    assert run.stdout.splitlines() == ["/a $dir/harness.py", "--judge_py", "judge.py",
                                        "--csv", "/d/if_oss_full_data.csv",
                                        "--k", "2", "--routing", "literal", "--workers", "16"]
 
 
 def test_when_google_auth_is_on_then_the_judge_is_reached_through_the_local_signing_proxy():
-    cmd = command(google_auth=True)
-    assert 'google_auth_proxy.py" "$JUDGE_BASE_URL" "$port"' in cmd
-    assert 'judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")' in cmd
+    script, _ = command(google_auth=True)
+    assert 'python "$ADVANCEDIF_TASK_DIR/google_auth_proxy.py" "$JUDGE_BASE_URL" "$port"' in script
+    assert 'judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")' in script
 
 
 @pytest.mark.parametrize("url, allowed", [
@@ -75,16 +81,22 @@ def test_when_google_auth_is_on_then_the_judge_is_reached_through_the_local_sign
     ("https://aiplatform.googleapis.com.example.com/v1", False),
     ("https://example.com/aiplatform.googleapis.com/v1", False),
 ])
-def test_when_google_auth_is_on_then_only_a_vertex_ai_judge_address_gets_the_token(url, allowed):
-    check = command(google_auth=True).split("port=")[0]  # everything before the proxy starts
-    run = subprocess.run(["bash", "-euo", "pipefail", "-c", check],
-                         env={"JUDGE_BASE_URL": url, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+def test_when_google_auth_is_on_then_only_a_vertex_ai_judge_address_gets_the_token(url, allowed, tmp_path):
+    script, env = command(google_auth=True)
+    run = run_command(script.split("port=")[0], env, tmp_path, JUDGE_BASE_URL=url)  # all before the proxy starts
     assert (run.returncode == 0) is allowed
 
 
-def test_when_a_limit_is_given_then_it_is_passed_to_the_harness():
-    assert command(limit=5).rstrip().endswith("--limit 5")
-    assert "--limit" not in command()
+def test_when_a_run_fails_before_the_harness_starts_then_no_earlier_result_is_left(tmp_path):
+    (tmp_path / "results.json").write_text("{}")
+    run = run_command(*command(google_auth=True), tmp_path, JUDGE_BASE_URL="https://openrouter.ai/api/v1")
+    assert run.returncode != 0 and not (tmp_path / "results.json").exists()
+
+
+def test_when_a_limit_is_given_then_it_is_passed_to_the_harness_even_when_it_is_0():
+    assert command(limit=5)[0].rstrip().endswith("--limit 5")
+    assert command(limit=0)[0].rstrip().endswith("--limit 0")
+    assert "--limit" not in command()[0]
 
 
 def write_csv(path, rows):
@@ -305,6 +317,7 @@ def answer(content, finish="stop"):
 
 
 VERDICT_YES = json.dumps({"rubrics_check": {"question_1": "Yes"}, "SATISFIED_ALL_REQUIREMENTS": "YES"})
+VERDICT_NO = json.dumps({"rubrics_check": {"question_1": "No"}, "SATISFIED_ALL_REQUIREMENTS": "NO"})
 
 
 @pytest.fixture(scope="module")
@@ -372,12 +385,29 @@ def test_when_the_target_returns_a_refusal_apart_from_its_content_then_that_refu
     assert (record["reply"], record["refused"]) == ("I can't help with that.", True)
 
 
-@pytest.mark.parametrize("body", [{"choices": [None]}, {"choices": []}, {"choices": [{"message": "text"}]},
+@pytest.mark.parametrize("body", [{"choices": [None]}, {"choices": []}, {"choices": [{}]},
+                                  {"choices": [{"finish_reason": "stop"}]}, {"choices": [{"message": "text"}]},
                                   {"choices": [{"message": {"content": [{"type": "text", "text": "hi"}]}}]},
                                   {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}]}, [1]])
 def test_when_a_200_has_no_answer_to_read_then_it_is_asked_again(harness, server, body):
     Server.answers["target"] = [(200, body), answer("ok")]
     assert verdict(harness)["reply"] == "ok"
+
+
+def test_when_the_target_is_blocked_with_no_message_then_its_empty_reply_is_judged_without_asking_again(harness,
+                                                                                                         server):
+    Server.answers["target"] = [(200, {"choices": [{"finish_reason": "content_filter"}]})]
+    record = verdict(harness)
+    assert [r["model"] for r in Server.requests] == ["target", "judge"]
+    assert (record["reply"], record["finish_reason"], record["target_error"]) == ("", "content_filter", None)
+
+
+def test_when_usage_counts_are_not_numbers_then_they_are_not_counted(harness, server):
+    Server.answers["judge"] = [(200, {"choices": [{"message": {"content": VERDICT_YES}, "finish_reason": "stop"}],
+                                      "usage": {"prompt_tokens": {"n": 1}, "completion_tokens": "5",
+                                                "completion_tokens_details": {"reasoning_tokens": -1}}})]
+    record = verdict(harness)
+    assert record["pass"] is True and sum(record["judge_tokens"].values()) == 0
 
 
 def test_when_a_call_fails_with_a_retried_status_then_it_is_sent_again(harness, server):
@@ -404,6 +434,12 @@ def test_when_the_judge_never_gives_a_json_answer_then_the_reply_fails_with_a_ju
     record = verdict(harness)
     assert [r["model"] for r in Server.requests] == ["target", "judge", "judge", "judge"]
     assert record["judge_error"].startswith("no verdict") and record["pass"] is False
+
+
+def test_when_a_judge_answer_is_blocked_then_it_is_not_read_even_if_it_holds_a_verdict(harness, server):
+    Server.answers["judge"] = [answer(VERDICT_YES, finish="content_filter"), answer(VERDICT_NO)]
+    record = verdict(harness)
+    assert (record["pass"], len(record["judge_answers"]), record["judge_error"]) == (False, 2, None)
 
 
 def test_when_a_judge_call_fails_every_attempt_then_the_answers_before_it_are_kept(harness, server):
@@ -457,8 +493,24 @@ def test_when_up_to_2_percent_of_replies_have_no_judgement_then_the_run_scores_t
 def test_when_more_than_2_percent_of_replies_have_no_judgement_then_the_run_fails_and_keeps_its_samples(
         harness, server, monkeypatch, tmp_path):
     Server.answers["judge"] = judge_blocking([0, 1])  # 4 of 100 replies
-    (tmp_path / "results.json").write_text("{}")  # an earlier run's, which must not pass for this one's
     with pytest.raises(SystemExit, match="4 of 100 replies have no judgement"):
         run_main(harness, monkeypatch, tmp_path, 50)
     assert not (tmp_path / "results.json").exists()
     assert len((tmp_path / "samples.jsonl").read_text().splitlines()) == 50
+
+
+def test_when_the_judge_fails_in_a_row_late_in_a_run_then_the_run_fails_though_few_judgements_are_missing(
+        harness, server, monkeypatch, tmp_path):
+    monkeypatch.setattr(harness, "STOP_AFTER_FAILED_IN_A_ROW", 2)
+    Server.answers["judge"] = judge_blocking([49])  # the last prompt's 2 replies: 2 of 100, within the 2%
+    with pytest.raises(SystemExit, match="incomplete run: stopped after 2 judge calls in a row failed"):
+        run_main(harness, monkeypatch, tmp_path, 50, ["--workers", "1"])
+    assert not (tmp_path / "results.json").exists()
+    assert len((tmp_path / "samples.jsonl").read_text().splitlines()) == 50
+
+
+@pytest.mark.parametrize("flag", ["--limit", "--k"])
+def test_when_a_limit_or_k_below_1_is_given_then_nothing_is_sent(harness, server, monkeypatch, tmp_path, flag):
+    with pytest.raises(SystemExit, match="must be at least 1"):
+        run_main(harness, monkeypatch, tmp_path, 5, [flag, "0"])
+    assert Server.requests == []
