@@ -227,8 +227,10 @@ def test_when_an_item_is_answered_by_number_and_by_text_then_the_numbered_answer
 
 
 @pytest.mark.parametrize("answer, verdict", [("No, it does not, yes it tries. No", False), ("Yes. It mostly is.", True),
-                                             ("Partly: yesterday's style", True)])
-def test_a_rubric_answer_is_read_by_its_last_word_then_its_first_then_any_yes(harness, answer, verdict):
+                                             ("Partly: it says yes to most of it.", True),
+                                             ("The answer is that Emma has brown eyes.", False),
+                                             ("Partly: yesterday's style", False)])
+def test_a_rubric_answer_is_read_by_its_last_word_then_its_first_then_the_word_yes(harness, answer, verdict):
     assert harness.rubric_verdict(answer) is verdict
 
 
@@ -488,6 +490,13 @@ def test_when_up_to_2_percent_of_replies_have_no_judgement_then_the_run_scores_t
     rows = [json.loads(line) for line in (tmp_path / "samples.jsonl").read_text().splitlines()]
     assert [(r["item_id"], r["pass_at_1"], len(r["replies"])) for r in rows[:2]] == [
         (f"{CC}/0000", 0.0, 2), (f"{CC}/0001", 1.0, 2)]
+
+
+def test_when_an_answer_holds_a_lone_surrogate_then_samples_are_still_written_and_read_back(harness, server,
+                                                                                           tmp_path):
+    row = {"item_id": f"{CC}/0000", "replies": [{"judge_answers": [json.loads('"bad \\ud800 escape"')]}]}
+    harness.write_samples([row])
+    assert json.loads((tmp_path / "samples.jsonl").read_text(encoding="utf-8")) == row
 
 
 def test_when_more_than_2_percent_of_replies_have_no_judgement_then_the_run_fails_and_keeps_its_samples(

@@ -19,7 +19,7 @@ judge prompts, scored as pass@1.
   empty or blocked one, say) is asked again, at most 3 times in all.
 - **Verdicts.** A reply passes when the judge's `SATISFIED_ALL_REQUIREMENTS` is yes, as in the release. Each rubric
   item's answer (keyed `question_<n>`, or by the item's own text, which the judge sometimes uses, and then for every
-  item with that text) is read by its last word, else its first, else by the release's rule (any "yes"); `strict` is
+  item with that text) is read by its last word, else its first, else by whether it has the word yes; `strict` is
   the reading that every item passed. `rubric_pass_rate` is the share of all rubric items read as passed, those of
   unjudged replies counting as failed; it is not the release's micro rate, which counts only the answers a successful
   judgement returned.
@@ -137,12 +137,13 @@ def compose_prompt(meta, item: dict, reply: str, template: str) -> str:
 
 def rubric_verdict(answer: str) -> bool:
     """A rubric answer's yes or no: its last word (the release's worked examples end on the verdict), else its first,
-    else the release's own rule, which counts any answer containing "yes"."""
+    else whether it has the word yes anywhere. (The release counts any answer containing "yes", which reads "brown
+    eyes" as a yes.)"""
     words = re.findall(r"[a-z]+", answer.lower())
     for word in words[-1:] + words[:1]:
         if word in ("yes", "no"):
             return word == "yes"
-    return "yes" in answer.lower()
+    return "yes" in words
 
 
 def normalized(text: str) -> str:
@@ -418,7 +419,9 @@ def item_row(item: dict, replies: list[dict], k: int, routing: str) -> dict:
 
 
 def write_samples(rows: list[dict]) -> None:
-    with open(Path(os.environ["MHEVAL_OUTPUT_DIR"]) / "samples.jsonl", "w", encoding="utf-8") as f:
+    # backslashreplace: a lone surrogate (a judge or reply may escape one) is written as its JSON escape
+    with open(Path(os.environ["MHEVAL_OUTPUT_DIR"]) / "samples.jsonl", "w", encoding="utf-8",
+              errors="backslashreplace") as f:
         f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
 
