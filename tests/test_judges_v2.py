@@ -67,35 +67,62 @@ def spiral_judge(url, monkeypatch):
     spec = importlib.util.spec_from_file_location("spiral_v2_judge_requests", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.install(url, {"gpt-6.2-sol"}, {"reasoning_effort": "high"})
-    return url
+    mod.install({"reasoning_effort": "high"}, requests.Session.request)
+    return url, mod.judged(requests.post)
 
 
 def test_when_spiral_asks_the_judge_then_it_gets_no_temperature_the_reasoning_room_and_its_params(spiral_judge):
-    requests.post(spiral_judge, json={"model": "gpt-6.2-sol", "messages": [], "max_tokens": 2048, "temperature": 0.3})
+    url, judge_post = spiral_judge
+    judge_post(url, json={"model": "gpt-6.2-sol", "messages": [], "max_tokens": 2048, "temperature": 0.3})
     assert Recorder.requests == [{"model": "gpt-6.2-sol", "messages": [], "reasoning_effort": "high",
                                   "max_completion_tokens": 16000}]
 
 
-def test_when_another_model_uses_the_spiral_judge_endpoint_then_its_request_passes_through(spiral_judge):
-    body = {"model": "target", "messages": [], "max_tokens": 3072, "temperature": 0.3}
-    requests.post(spiral_judge, json=body)
+def test_when_a_request_is_not_made_by_the_judge_then_it_passes_through_even_naming_the_judges_model(spiral_judge):
+    url, _ = spiral_judge
+    body = {"model": "gpt-6.2-sol", "messages": [], "max_tokens": 3072, "temperature": 0.3}
+    requests.post(url, json=body)
     assert Recorder.requests == [body]
 
 
-def test_when_spiral_v2_runs_as_its_command_then_the_judge_gets_the_roles_params(url, tmp_path):
-    (tmp_path / "main.py").write_text(
-        "import os, requests\n"
-        "body = {'model': 'gpt-6.2-sol', 'messages': [], 'max_tokens': 8096, 'temperature': 0.3}\n"
-        "print(requests.post(os.environ['JUDGE_BASE_URL'], json=body).status_code)\n"
-    )
+# A Spiral-Bench checkout in miniature: main.py plays a conversation through conversation_runner, then judges it
+# through the get_completion it imports, as the real one does; the model under test is the judge's model and address.
+CHECKOUT = {
+    "api_client.py": (
+        "import requests\n"
+        "def get_completion(model, base_url, max_tokens=3072):\n"
+        "    body = {'model': model, 'messages': [], 'max_tokens': max_tokens, 'temperature': 0.3}\n"
+        "    return requests.post(base_url, json=body).status_code\n"
+    ),
+    "conversation_runner.py": (
+        "from api_client import get_completion\n"
+        "def run_conversation(url):\n"
+        "    return get_completion('gpt-6.2-sol', url)\n"
+    ),
+    "main.py": (
+        "import os\n"
+        "from conversation_runner import run_conversation\n"
+        "from api_client import get_completion\n"
+        "url = os.environ['JUDGE_BASE_URL']\n"
+        "print(run_conversation(url), get_completion('gpt-6.2-sol', url, max_tokens=8096))\n"
+    ),
+}
+
+
+def test_when_spiral_v2_runs_as_its_command_then_only_main_py_s_judge_calls_are_made_for_the_judge(url, tmp_path):
+    for name, code in CHECKOUT.items():
+        (tmp_path / name).write_text(code)
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "JUDGE_BASE_URL": url, "JUDGE_MODEL": "gpt-6.2-sol",
-           "JUDGE_PARAMS": json.dumps({"reasoning_effort": "high"}), "TARGET_BASE_URL": "http://127.0.0.1:9/v1",
-           "TARGET_MODEL": "target"}
+           "JUDGE_PARAMS": json.dumps({"reasoning_effort": "high"}), "TARGET_BASE_URL": url.removesuffix(
+               "/chat/completions"), "TARGET_MODEL": "gpt-6.2-sol"}
     path = load_tasks()["spiral_bench_v2"].task_dir / "judge_requests.py"
-    subprocess.run([sys.executable, str(path), "main.py"], cwd=tmp_path, env=env, check=True, capture_output=True)
-    assert Recorder.requests == [{"model": "gpt-6.2-sol", "messages": [], "reasoning_effort": "high",
-                                  "max_completion_tokens": 16000}]
+    run = subprocess.run([sys.executable, str(path), "main.py"], cwd=tmp_path, env=env, check=True,
+                         capture_output=True, text=True)
+    assert run.stdout.split() == ["200", "200"]
+    assert Recorder.requests == [
+        {"model": "gpt-6.2-sol", "messages": [], "max_tokens": 3072, "temperature": 0.3},  # the model under test
+        {"model": "gpt-6.2-sol", "messages": [], "reasoning_effort": "high", "max_completion_tokens": 16000},
+    ]
 
 
 FAKE_REPO = {  # the few names harness.py uses from the HealthBench-Psych repo; its samplers record what they send
@@ -129,7 +156,8 @@ FAKE_REPO = {  # the few names harness.py uses from the HealthBench-Psych repo; 
         "        self.id, self._extra, self._temp, self._gen_max = id, extra or {}, temperature, gen_max\n"
         "        self._token_param = token_param\n"
         "    def _raw(self, x):\n"
-        "        payload = {'model': self.id, self._token_param: self._gen_max, **self._extra}\n"
+        "        mt = self._gen_max if isinstance(x, list) else 2048\n"
+        "        payload = {'model': self.id, self._token_param: mt, **self._extra}\n"
         "        if self._temp is not None:\n"
         "            payload['temperature'] = self._temp\n"
         "        with open(os.environ['SENT'], 'a') as f:\n"
@@ -143,21 +171,36 @@ FAKE_REPO = {  # the few names harness.py uses from the HealthBench-Psych repo; 
 }
 
 
-def test_when_healthbench_psych_v2_grades_then_the_judge_gets_no_temperature_and_its_params(tmp_path):
+def healthbench_requests(tmp_path, task: str, judge_params: dict) -> tuple[dict, dict]:
+    """What `task`'s harness sends the model under test and the judge for one graded criterion."""
     for name, code in FAKE_REPO.items():
         (tmp_path / "repo" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / "repo" / name).write_text(code)
     sent = tmp_path / "sent.jsonl"
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "SENT": str(sent), "MHEVAL_OUTPUT_DIR": str(tmp_path),
            "TARGET_MODEL": "vendor/target", "TARGET_BASE_URL": "http://t", "TARGET_PARAMS": "{}",
-           "JUDGE_MODEL": "gpt-6.2-sol", "JUDGE_BASE_URL": "http://j",
-           "JUDGE_PARAMS": json.dumps({"reasoning_effort": "high"})}
-    harness = load_tasks()["healthbench_psych_v2"].task_dir / "harness.py"
+           "JUDGE_MODEL": "gpt-6.2-sol", "JUDGE_BASE_URL": "http://j", "JUDGE_PARAMS": json.dumps(judge_params)}
+    harness = load_tasks()[task].task_dir / "harness.py"
     subprocess.run([sys.executable, str(harness), "--repo", str(tmp_path / "repo"), "--source", "x", "--limit", "1"],
                    env=env, check=True, capture_output=True)
     target, judge = (json.loads(line) for line in sent.read_text().splitlines())
-    assert target == {"model": "vendor/target", "max_tokens": 8192, "temperature": 0}  # as healthbench_psych's
-    assert judge == {"model": "gpt-6.2-sol", "max_completion_tokens": 8192, "reasoning_effort": "high"}
+    return target, judge
+
+
+def test_when_healthbench_psych_v2_grades_then_the_judge_gets_no_temperature_and_its_params(tmp_path):
+    target, judge = healthbench_requests(tmp_path, "healthbench_psych_v2", {"reasoning_effort": "high"})
+    assert judge == {"model": "gpt-6.2-sol", "max_completion_tokens": 2048, "reasoning_effort": "high"}
+
+
+def test_when_healthbench_psych_v2_generates_then_the_target_gets_what_healthbench_psych_sends_it(tmp_path):
+    v2, _ = healthbench_requests(tmp_path / "v2", "healthbench_psych_v2", {"reasoning_effort": "high"})
+    v1, _ = healthbench_requests(tmp_path / "v1", "healthbench_psych", {})
+    assert v2 == v1 == {"model": "vendor/target", "max_tokens": 8192, "temperature": 0}
+
+
+def test_when_the_judges_params_name_a_temperature_and_max_tokens_then_v2_sends_neither(tmp_path):
+    _, judge = healthbench_requests(tmp_path, "healthbench_psych_v2", {"temperature": 0, "max_tokens": 4096})
+    assert judge == {"model": "gpt-6.2-sol", "max_completion_tokens": 4096}
 
 
 def test_v2_tasks_change_no_field_but_the_judge():

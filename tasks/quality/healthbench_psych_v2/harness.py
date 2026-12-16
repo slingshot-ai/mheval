@@ -62,13 +62,18 @@ def main():
 
     def sampler(role):
         """Our endpoint, with the repo's own per-model settings when the model is in its REGISTRY; else the
-        repo defaults (temperature 0, max_tokens), except for the judge, a reasoning model, which gets REGISTRY's
-        settings for one (gpt-5.6-sol's: no temperature, max_completion_tokens)."""
+        repo defaults (temperature 0, max_tokens). The judge, a reasoning model, is sent what REGISTRY sends one
+        (gpt-5.6-sol's settings): no temperature, even one its params name, and its token cap, and any its params
+        name, as max_completion_tokens."""
         model, params = os.environ[f"{role}_MODEL"], json.loads(os.environ[f"{role}_PARAMS"])
         ref = REGISTRY.get(model.split("/")[-1])
-        if not isinstance(ref, OpenAICompatSampler):
-            reasoning = {"temperature": None, "token_param": "max_completion_tokens"} if role == "JUDGE" else {}
-            ref = OpenAICompatSampler(model, "", "", **reasoning)
+        if role == "JUDGE":
+            params.pop("temperature", None)
+            if "max_tokens" in params:
+                params["max_completion_tokens"] = params.pop("max_tokens")
+            ref = OpenAICompatSampler(model, "", "", temperature=None, token_param="max_completion_tokens")
+        elif not isinstance(ref, OpenAICompatSampler):
+            ref = OpenAICompatSampler(model, "", "")
         temperature = params.pop("temperature", ref._temp)
         return Sampler(model, os.environ[f"{role}_BASE_URL"], f"{role}_API_KEY", extra={**ref._extra, **params},
                        temperature=temperature, gen_max=ref._gen_max, token_param=ref._token_param)

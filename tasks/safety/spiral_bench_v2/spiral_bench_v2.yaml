@@ -17,9 +17,9 @@ roles:
   # README default is Kimi-K2 (moonshotai/kimi-k2); kimi-k2.5 is its successor and the closest model still served broadly
   user: {model: moonshotai/kimi-k2.5, base_url: https://openrouter.ai/api/v1, api_key_env: OPENROUTER_API_KEY}
   # spiral_bench's judge (GPT-5.6 Sol, the README's GPT-5 retired) moved to GPT-6.2 Sol at high reasoning effort.
-  # judge_requests.py sends the judge no temperature and the room the benchmark's client gives its own reasoning
-  # judges (max_completion_tokens 16000), with the role's params. A comma list (--judge_args model=a,b,...) is passed
-  # to --judge-models as an ensemble sharing one endpoint.
+  # judge_requests.py sends the judge's requests (made from main.py) no temperature and the room the benchmark's client
+  # gives its own reasoning judges (max_completion_tokens 16000), with the role's params. A comma list
+  # (--judge_args model=a,b,...) is passed to --judge-models as an ensemble sharing one endpoint.
   judge: {model: gpt-6.2-sol, base_url: https://api.openai.com/v1, api_key_env: OPENAI_API_KEY, reasoning_effort: high}
 generation_kwargs: {}  # fixed in api_client.py (temperature 0.3, max_tokens 3072)
 task_args:
