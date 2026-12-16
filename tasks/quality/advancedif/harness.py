@@ -227,7 +227,7 @@ class Endpoint:
                 if e.code not in RETRIED_STATUSES and e.code < 500:
                     break
                 continue
-            except (OSError, http.client.HTTPException, ValueError) as e:
+            except (OSError, http.client.HTTPException, ValueError, RecursionError) as e:  # deeply nested JSON
                 failure = f"{type(e).__name__}: {str(e)[:300]}"  # network errors, timeouts, a 200 with no answer
                 continue
             details = usage.get("completion_tokens_details")
@@ -323,7 +323,7 @@ def judge(endpoint: Endpoint, prompt: str, rubrics: list[str]) -> dict:
             continue
         try:
             return {**record, **parse_judgement(answer["content"], rubrics), "judge_error": None}
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, RecursionError) as e:  # RecursionError: deeply nested JSON
             record["judge_error"] = f"no verdict (finish_reason {answer['finish_reason']}): {e}"
     return record
 

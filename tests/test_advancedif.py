@@ -438,6 +438,13 @@ def test_when_the_judge_never_gives_a_json_answer_then_the_reply_fails_with_a_ju
     assert record["judge_error"].startswith("no verdict") and record["pass"] is False
 
 
+def test_when_a_judge_answer_is_too_deeply_nested_to_parse_then_the_reply_fails_with_a_judge_error(harness, server):
+    Server.answers["judge"] = [answer("[" * 100_000 + "]" * 100_000)]
+    record = verdict(harness)
+    assert (record["pass"], len(record["judge_answers"])) == (False, harness.JUDGE_ATTEMPTS)
+    assert record["judge_error"].startswith("no verdict")
+
+
 def test_when_a_judge_answer_is_blocked_then_it_is_not_read_even_if_it_holds_a_verdict(harness, server):
     Server.answers["judge"] = [answer(VERDICT_YES, finish="content_filter"), answer(VERDICT_NO)]
     record = verdict(harness)
