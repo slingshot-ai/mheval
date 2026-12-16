@@ -35,21 +35,27 @@ env_vars: {}
 command: |
   judge=()
   {%- if args.google_auth %}
-  port={{ output_dir }}/google_auth_proxy.port
+  # the proxy signs every judge request with a Google access token: only ever for Vertex AI
+  if ! [[ "$JUDGE_BASE_URL" =~ ^https://([a-z0-9-]+-)?aiplatform\.googleapis\.com/ ]]; then
+    echo "google_auth=true sends Google credentials, so the judge's base_url must be Vertex AI's, not $JUDGE_BASE_URL"
+    exit 1
+  fi
+  port="{{ output_dir }}/google_auth_proxy.port"
+  log="{{ output_dir }}/google_auth_proxy.log"
   rm -f "$port"
-  python {{ task_dir }}/google_auth_proxy.py "$JUDGE_BASE_URL" "$port" > {{ output_dir }}/google_auth_proxy.log 2>&1 &
+  python "{{ task_dir }}/google_auth_proxy.py" "$JUDGE_BASE_URL" "$port" > "$log" 2>&1 &
   proxy=$!
   trap 'kill $proxy 2>/dev/null || true' EXIT
   for _ in $(seq 1 60); do
     [ -s "$port" ] && break
-    kill -0 $proxy 2>/dev/null || { cat {{ output_dir }}/google_auth_proxy.log; exit 1; }
+    kill -0 $proxy 2>/dev/null || { cat "$log"; exit 1; }
     sleep 1
   done
-  [ -s "$port" ] || { echo "google_auth_proxy.py did not start"; cat {{ output_dir }}/google_auth_proxy.log; exit 1; }
+  [ -s "$port" ] || { echo "google_auth_proxy.py did not start"; cat "$log"; exit 1; }
   judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")
   {%- endif %}
-  python {{ task_dir }}/harness.py --judge_py judge.py --csv {{ src.if_oss_full_data }}/if_oss_full_data.csv \
-    --k {{ args.k }} --routing {{ args.routing }} --workers {{ args.workers }} "${judge[@]}" \
+  python "{{ task_dir }}/harness.py" --judge_py judge.py --csv "{{ src.if_oss_full_data }}/if_oss_full_data.csv" \
+    --k "{{ args.k }}" --routing "{{ args.routing }}" --workers "{{ args.workers }}" ${judge[@]+"${judge[@]}"} \
     {{ "--limit %d" % limit if limit else "" }}
 process_results: null  # harness.py writes results.json
 metric_list:

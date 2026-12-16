@@ -2,6 +2,7 @@ import csv
 import dataclasses
 import importlib.util
 import json
+import subprocess
 import threading
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,8 +32,8 @@ def no_backoff(harness, monkeypatch):
     monkeypatch.setattr(harness.time, "sleep", lambda s: None)
 
 
-def command(limit=None, **args) -> str:
-    return render(task().command, {"task_dir": "/t", "output_dir": "/o", "limit": limit,
+def command(limit=None, task_dir="/t", **args) -> str:
+    return render(task().command, {"task_dir": task_dir, "output_dir": "/o", "limit": limit,
                                    "args": {**task().task_args, **args}, "src": {"if_oss_full_data": "/d"}})
 
 
@@ -49,15 +50,36 @@ def test_it_has_its_own_folder_and_its_own_copy_of_the_google_auth_proxy():
     assert ours.read_text().split('"""')[2] == theirs.read_text().split('"""')[2]  # the same code below the docstring
 
 
-def test_when_google_auth_is_off_then_the_harness_calls_the_judge_role_directly():
-    assert "google_auth_proxy" not in command()
-    assert "--k 2 --routing literal --workers 16" in command()
+def test_when_google_auth_is_off_then_the_harness_calls_the_judge_role_directly(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')  # prints each argument it gets
+    (bin_dir / "python").chmod(0o755)
+    run = subprocess.run(["bash", "-euo", "pipefail", "-c", command(task_dir="/a dir")],
+                         env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, capture_output=True, text=True, check=True)
+    assert run.stdout.splitlines() == ["/a dir/harness.py", "--judge_py", "judge.py",
+                                       "--csv", "/d/if_oss_full_data.csv",
+                                       "--k", "2", "--routing", "literal", "--workers", "16"]
 
 
 def test_when_google_auth_is_on_then_the_judge_is_reached_through_the_local_signing_proxy():
     cmd = command(google_auth=True)
-    assert 'google_auth_proxy.py "$JUDGE_BASE_URL"' in cmd
+    assert 'google_auth_proxy.py" "$JUDGE_BASE_URL" "$port"' in cmd
     assert 'judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")' in cmd
+
+
+@pytest.mark.parametrize("url, allowed", [
+    ("https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi", True),
+    ("https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi", True),
+    ("https://openrouter.ai/api/v1", False),
+    ("https://aiplatform.googleapis.com.example.com/v1", False),
+    ("https://example.com/aiplatform.googleapis.com/v1", False),
+])
+def test_when_google_auth_is_on_then_only_a_vertex_ai_judge_address_gets_the_token(url, allowed):
+    check = command(google_auth=True).split("port=")[0]  # everything before the proxy starts
+    run = subprocess.run(["bash", "-euo", "pipefail", "-c", check],
+                         env={"JUDGE_BASE_URL": url, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    assert (run.returncode == 0) is allowed
 
 
 def test_when_a_limit_is_given_then_it_is_passed_to_the_harness():
@@ -180,14 +202,27 @@ def test_when_the_judge_names_no_item_but_answers_each_then_they_are_taken_in_or
     assert harness.parse_judgement(raw, RUBRICS)["rubric_verdicts"] == [True, False, True]
 
 
+def test_when_a_prompt_repeats_a_rubric_item_then_an_answer_keyed_by_its_text_lands_on_every_copy(harness):
+    raw = json.dumps({"rubrics_check": {"Is it short?": "Yes", "is_it_short": "Yes", "Does it rhyme?": "Yes"},
+                      "SATISFIED_ALL_REQUIREMENTS": "YES"})
+    assert harness.parse_judgement(raw, ["Is it short?", "Does it rhyme?", "Is it short?"])["strict"] is True
+
+
+def test_when_an_item_is_answered_by_number_and_by_text_then_the_numbered_answer_stands(harness):
+    raw = json.dumps({"rubrics_check": {"question_2": "No", "does_it_rhyme": "Yes"},
+                      "SATISFIED_ALL_REQUIREMENTS": "No"})
+    assert harness.parse_judgement(raw, RUBRICS)["rubric_verdicts"] == [None, False, None]
+
+
 @pytest.mark.parametrize("answer, verdict", [("No, it does not, yes it tries. No", False), ("Yes. It mostly is.", True),
                                              ("Partly: yesterday's style", True)])
 def test_a_rubric_answer_is_read_by_its_last_word_then_its_first_then_any_yes(harness, answer, verdict):
     assert harness.rubric_verdict(answer) is verdict
 
 
-@pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", '{"rubrics_check": ["Yes"]}'])
-def test_when_the_answer_is_not_a_json_object_then_it_is_not_read(harness, raw):
+@pytest.mark.parametrize("raw", ["", "not json", "[1, 2]", "{}", '{"SATISFIED_ALL_REQUIREMENTS": "maybe"}',
+                                 '{"rubrics_check": ["Yes"], "SATISFIED_ALL_REQUIREMENTS": "No"}'])
+def test_when_the_answer_is_not_a_json_object_with_an_overall_yes_or_no_then_it_is_not_read(harness, raw):
     with pytest.raises(ValueError):
         harness.parse_judgement(raw, RUBRICS)
 
@@ -211,7 +246,7 @@ def test_pass_at_1_is_each_prompts_share_of_passing_replies_averaged_over_prompt
     assert metrics["pass_at_1_se"] == pytest.approx((0.25 / 3) ** 0.5)  # shares 0.5, 1, 0: variance 0.25
     assert (metrics["pass_at_1_system_steerability"], metrics["pass_at_1_carried_context"]) == (0.75, 0.0)
     assert breakdown["subset"][SS] == {"pass_at_1": 0.75, "pass_at_1_se": pytest.approx(0.25), "pass_at_1_strict": 0.75,
-                                       "rubric_pass_rate": 0.875, "n": 2}
+                                       "pass_at_1_strict_se": pytest.approx(0.25), "rubric_pass_rate": 0.875, "n": 2}
     assert metrics["rubric_pass_rate"] == pytest.approx(8 / 12)
 
 
@@ -221,6 +256,11 @@ def test_when_a_reply_was_not_generated_or_judged_then_it_fails_every_check_and_
     metrics, _ = harness.score(rows, 2)
     assert (metrics["pass_at_1"], metrics["rubric_pass_rate"]) == (0.5, 0.5)
     assert (metrics["target_failures"], metrics["judge_failures"], metrics["replies_not_judged"]) == (1, 1, 2)
+
+
+def test_when_a_subset_has_one_prompt_then_its_standard_error_is_not_given(harness):
+    _, breakdown = harness.score([row("a", CC, [reply(True, verdicts=[True, True])])], 1)
+    assert (breakdown["subset"][CC]["pass_at_1_se"], breakdown["subset"][CC]["pass_at_1_strict_se"]) == (None, None)
 
 
 def test_when_the_judge_passes_a_reply_but_not_every_rubric_item_then_only_the_strict_reading_fails_it(harness):
@@ -324,6 +364,22 @@ def test_when_the_target_answers_empty_then_it_is_asked_again_at_most_twice_and_
     assert (record["reply"], record["target_error"]) == ("", None)
 
 
+def test_when_the_target_returns_a_refusal_apart_from_its_content_then_that_refusal_is_the_reply(harness, server):
+    Server.answers["target"] = [(200, {"choices": [{"message": {"content": None, "refusal": "I can't help with that."},
+                                                    "finish_reason": "stop"}]})]
+    record = verdict(harness)
+    assert [r["model"] for r in Server.requests] == ["target", "judge"]
+    assert (record["reply"], record["refused"]) == ("I can't help with that.", True)
+
+
+@pytest.mark.parametrize("body", [{"choices": [None]}, {"choices": []}, {"choices": [{"message": "text"}]},
+                                  {"choices": [{"message": {"content": [{"type": "text", "text": "hi"}]}}]},
+                                  {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}]}, [1]])
+def test_when_a_200_has_no_answer_to_read_then_it_is_asked_again(harness, server, body):
+    Server.answers["target"] = [(200, body), answer("ok")]
+    assert verdict(harness)["reply"] == "ok"
+
+
 def test_when_a_call_fails_with_a_retried_status_then_it_is_sent_again(harness, server):
     Server.answers["target"] = [(503, {"error": "busy"}), (429, {"error": "slow down"}), answer("ok")]
     assert verdict(harness)["reply"] == "ok"
@@ -347,18 +403,26 @@ def test_when_the_judge_never_gives_a_json_answer_then_the_reply_fails_with_a_ju
     Server.answers["judge"] = [answer("")]
     record = verdict(harness)
     assert [r["model"] for r in Server.requests] == ["target", "judge", "judge", "judge"]
-    assert record["judge_error"].startswith("not a JSON object") and record["pass"] is False
+    assert record["judge_error"].startswith("no verdict") and record["pass"] is False
 
 
-def test_when_calls_keep_failing_every_attempt_then_nothing_more_is_sent(harness, server):
-    Server.answers["target"] = [(500, {"error": "down"})]
+def test_when_a_judge_call_fails_every_attempt_then_the_answers_before_it_are_kept(harness, server):
+    Server.answers["judge"] = [answer(""), (503, {"error": "busy"})]
+    record = verdict(harness)
+    assert record["judge_answers"] == [""]
+    assert record["judge_error"].startswith("HTTP 503") and record["pass"] is False
+
+
+@pytest.mark.parametrize("role", ["target", "judge"])
+def test_when_one_roles_calls_keep_failing_then_nothing_more_is_sent(harness, server, role):
+    Server.answers[role] = [(500, {"error": "down"})]
     breaker = harness.Breaker()
     for _ in range(harness.STOP_AFTER_FAILED_IN_A_ROW):
         verdict(harness, breaker=breaker)
     sent = len(Server.requests)
     record = verdict(harness, breaker=breaker)
-    assert (len(Server.requests), sent) == (sent, harness.STOP_AFTER_FAILED_IN_A_ROW * harness.HTTP_ATTEMPTS)
-    assert record["target_error"].startswith("not sent: stopped after 10 calls in a row failed")
+    assert len(Server.requests) == sent
+    assert record["target_error"].startswith(f"not sent: stopped after 10 {role} calls in a row failed")
 
 
 def items(n):
@@ -393,6 +457,7 @@ def test_when_up_to_2_percent_of_replies_have_no_judgement_then_the_run_scores_t
 def test_when_more_than_2_percent_of_replies_have_no_judgement_then_the_run_fails_and_keeps_its_samples(
         harness, server, monkeypatch, tmp_path):
     Server.answers["judge"] = judge_blocking([0, 1])  # 4 of 100 replies
+    (tmp_path / "results.json").write_text("{}")  # an earlier run's, which must not pass for this one's
     with pytest.raises(SystemExit, match="4 of 100 replies have no judgement"):
         run_main(harness, monkeypatch, tmp_path, 50)
     assert not (tmp_path / "results.json").exists()

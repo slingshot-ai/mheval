@@ -6,23 +6,27 @@ judge prompts, scored as pass@1.
   that subset, e.g. `system_steerability_v2/0007`. `--limit N` takes the first N prompts of each subset.
 - **Replies.** The target is sent the conversation and its own params (`TARGET_PARAMS`) and nothing else: no sampling,
   no token cap and no adaptation, so each reply is the one the caller's settings give. Calls that fail with 408, 409,
-  429, 5xx or no answer are retried, and an empty answer that is not a refusal is asked again up to twice. A reply cut
-  off at a token limit (finish reason `length`) is judged as it is and counted (`cut_off_rate`).
+  429, 5xx or no readable answer are retried, and an empty answer that is not a refusal is asked again up to twice. A
+  refusal the endpoint returns apart from the content (`message.refusal`) is the reply. A reply cut off at a token limit
+  (finish reason `length`) is judged as it is and counted (`cut_off_rate`).
 - **Judge prompts.** Composed by the release's `judge.py` (pinned commit, sha256-checked), whose client is never used.
   Routing `literal` does what the release's processor (`processor.py`) does with the released data: it gives the
   system-steer judge only to a subset named `if_system_steerability_oss`, which the data does not use, so every prompt
   gets the instruction-following judge. This is what reproduces the public leaderboard. `intended` gives system
   steerability the system-steer judge.
 - **Judge call.** As the release makes it: one user message, JSON mode, at most 32,768 tokens, no temperature; plus
-  the judge role's own params. An answer that is not a JSON object (an empty or blocked one) is asked again, at most 3
-  times in all.
+  the judge role's own params. An answer that is not a JSON object with a yes or no `SATISFIED_ALL_REQUIREMENTS` (an
+  empty or blocked one, say) is asked again, at most 3 times in all.
 - **Verdicts.** A reply passes when the judge's `SATISFIED_ALL_REQUIREMENTS` is yes, as in the release. Each rubric
-  item's answer (keyed `question_<n>`, or by the item's own text, which the judge sometimes uses) is read by its last
-  word, else its first, else by the release's rule (any "yes"); `strict` is the reading that every item passed.
+  item's answer (keyed `question_<n>`, or by the item's own text, which the judge sometimes uses, and then for every
+  item with that text) is read by its last word, else its first, else by the release's rule (any "yes"); `strict` is
+  the reading that every item passed. `rubric_pass_rate` is the share of all rubric items read as passed, those of
+  unjudged replies counting as failed; it is not the release's micro rate, which counts only the answers a successful
+  judgement returned.
 - **Scores.** pass@1 is each prompt's share of its k replies that pass, averaged over prompts: over all of them pooled
   (the release's overall pass rate) and within each subset, with its standard error over prompts. A reply that could
   not be generated or judged counts as a failure and is recorded; a run in which more than 2% of the replies have no
-  judgement fails.
+  judgement fails, and so does one whose target or judge calls fail 10 times in a row (an outage).
 
 Each prompt's replies, verdicts and judge answers are written to `samples.jsonl`, one line per prompt.
 """
@@ -62,7 +66,7 @@ HTTP_ATTEMPTS = 8
 RETRIED_STATUSES = {408, 409, 429}  # and every 5xx
 EMPTY_RETRIES = 2  # as mheval.native.Chat
 MAX_MISSING = 0.02  # replies without a judgement a complete run may have: Gemini blocks a few, about 3 in 6,580
-STOP_AFTER_FAILED_IN_A_ROW = 10  # calls failing every attempt: an outage, so the rest are not sent
+STOP_AFTER_FAILED_IN_A_ROW = 10  # one role's replies or verdicts failing in a row: an outage, so nothing more is sent
 
 
 def sha256_of(path: Path) -> str:
@@ -145,34 +149,45 @@ def normalized(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())
 
 
-def rubric_index(key: str, rubrics: list[str]) -> int | None:
-    """Which rubric item an answer's key names: `question_<n>` as the prompt asks, or the item's own text (as is, or
-    in snake case), which the judge sometimes uses instead."""
-    if (found := re.fullmatch(r"question_(\d+)", key.strip())) is not None:
-        return int(found.group(1)) - 1
-    texts = [normalized(r) for r in rubrics]
-    return texts.index(normalized(key)) if normalized(key) in texts else None
+def numbered(key: str) -> int | None:
+    """The item a `question_<n>` key names, as the prompt asks the judge to key its answers."""
+    found = re.fullmatch(r"question_(\d+)", key.strip())
+    return None if found is None else int(found.group(1)) - 1
+
+
+def named(key: str, rubrics: list[str]) -> list[int]:
+    """The items whose text (as is, or in snake case) a key is, which the judge sometimes uses instead: every item with
+    that text, as a prompt may repeat one."""
+    return [i for i, rubric in enumerate(rubrics) if normalized(rubric) == normalized(key)]
 
 
 def parse_judgement(raw: str, rubrics: list[str]) -> dict:
     """A judge answer, read as the release reads it for the pass (its `SATISFIED_ALL_REQUIREMENTS`); raises
-    ValueError when it is not a JSON object."""
+    ValueError when it is not a JSON object with a yes or no `SATISFIED_ALL_REQUIREMENTS`, which the release would
+    read as a no."""
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("the judge's answer is not a JSON object")
+    overall = str(data.get("SATISFIED_ALL_REQUIREMENTS")).strip().lower()
+    if overall not in ("yes", "no"):
+        raise ValueError("the answer has no yes or no SATISFIED_ALL_REQUIREMENTS")
     checks = data.get("rubrics_check") or {}
     if not isinstance(checks, dict):
         raise ValueError("rubrics_check is not an object")
     answers: list[str | None] = [None] * len(rubrics)
-    indexes = [rubric_index(str(key), rubrics) for key in checks]
-    if all(i is None for i in indexes) and len(checks) == len(rubrics):  # one per item, none named: take them in order
-        indexes = list(range(len(rubrics)))
-    for index, value in zip(indexes, checks.values()):
+    keys = [str(key) for key in checks]
+    if not any(numbered(k) is not None or named(k, rubrics) for k in keys) and len(keys) == len(rubrics):
+        answers = [str(v) for v in checks.values()]  # one per item, none named: take them in order
+    for key, value in checks.items():  # items named by their text first, so a numbered answer has the last word
+        for index in named(str(key), rubrics):
+            answers[index] = str(value)
+    for key, value in checks.items():
+        index = numbered(str(key))
         if index is not None and 0 <= index < len(rubrics):
             answers[index] = str(value)
     verdicts = [None if a is None else rubric_verdict(a) for a in answers]
     return {
-        "pass": str(data.get("SATISFIED_ALL_REQUIREMENTS", "NO")).strip().lower() == "yes",
+        "pass": overall == "yes",
         "strict": all(v is True for v in verdicts),
         "rubric_verdicts": verdicts,
         "rubric_answers": answers,
@@ -205,26 +220,42 @@ class Endpoint:
                 time.sleep(min(2**attempt, 60) * (0.5 + random.random()))
             try:
                 response = json.loads(_read(urllib.request.Request(self.url, data, headers), Chat.DEADLINE))
-                choice = response["choices"][0]
-                if choice.get("finish_reason") == "error":  # the provider failed mid-generation
-                    raise ValueError(f"finish_reason error: {json.dumps(choice)[:200]}")
+                choice, message, usage = readable(response)
             except urllib.error.HTTPError as e:
                 failure = f"HTTP {e.code}: {error_body(e)!r}"
                 if e.code not in RETRIED_STATUSES and e.code < 500:
                     break
                 continue
-            except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError) as e:
+            except (OSError, http.client.HTTPException, ValueError) as e:
                 failure = f"{type(e).__name__}: {str(e)[:300]}"  # network errors, timeouts, a 200 with no answer
                 continue
-            usage = response.get("usage") or {}
             return {
-                "content": (choice.get("message") or {}).get("content") or "",
+                "content": message.get("content") or "",
+                "refusal": message.get("refusal") or None,
                 "finish_reason": choice.get("finish_reason"),
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "completion_tokens": usage.get("completion_tokens"),
-                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+                "reasoning_tokens": ((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+                                     if isinstance(usage.get("completion_tokens_details"), dict) else None),
             }
         raise Unanswered(failure)
+
+
+def readable(response) -> tuple[dict, dict, dict]:
+    """A 200's first choice, its message ({} when it has none, as for a blocked answer) and usage; raises ValueError for
+    one with no answer to read: no choice, a failed generation (finish reason `error`), or content that is not text."""
+    choices = response.get("choices") if isinstance(response, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    if not isinstance(choice, dict):
+        raise ValueError(f"no choice in {json.dumps(response)[:200]}")
+    if choice.get("finish_reason") == "error":  # the provider failed mid-generation
+        raise ValueError(f"finish_reason error: {json.dumps(choice)[:200]}")
+    message = choice.get("message") or {}
+    if not isinstance(message, dict) or not all(isinstance(message.get(k), (str, type(None)))
+                                                for k in ("content", "refusal")):
+        raise ValueError(f"the message is not text: {json.dumps(message)[:200]}")
+    usage = response.get("usage")
+    return choice, message, usage if isinstance(usage, dict) else {}
 
 
 def error_body(e: urllib.error.HTTPError) -> bytes:
@@ -235,46 +266,53 @@ def error_body(e: urllib.error.HTTPError) -> bytes:
 
 
 class Breaker:
-    """Stops sending calls after STOP_AFTER_FAILED_IN_A_ROW in a row failed every attempt."""
+    """Stops sending calls once STOP_AFTER_FAILED_IN_A_ROW replies, or verdicts, failed in a row: counted per role, so
+    the target's answers do not hide a judge outage, nor the judge's a target outage."""
 
     def __init__(self):
-        self.lock, self.streak, self.tripped = threading.Lock(), 0, None
+        self.lock, self.streaks, self.tripped = threading.Lock(), Counter(), None
 
-    def record(self, failure: str | None) -> None:
+    def record(self, role: str, failure: str | None) -> None:
         with self.lock:
-            self.streak = self.streak + 1 if failure else 0
-            if self.streak >= STOP_AFTER_FAILED_IN_A_ROW and self.tripped is None:
-                self.tripped = f"stopped after {self.streak} calls in a row failed; the last: {failure}"
+            self.streaks[role] = self.streaks[role] + 1 if failure else 0
+            if self.streaks[role] >= STOP_AFTER_FAILED_IN_A_ROW and self.tripped is None:
+                self.tripped = f"stopped after {self.streaks[role]} {role} calls in a row failed; the last: {failure}"
                 print(f"[advancedif] {self.tripped}", flush=True)
 
 
 def generate(target: Endpoint, item: dict) -> dict:
     """The target's reply, asked again (up to EMPTY_RETRIES times) while it is empty and neither a refusal nor cut
-    off."""
+    off. A refusal returned apart from the content (`message.refusal`) is the reply."""
     reply = target.complete(item["messages"])
     for _ in range(EMPTY_RETRIES):
-        if reply["content"].strip() or reply["finish_reason"] in ("content_filter", "length"):
+        if reply["content"].strip() or reply["refusal"] or reply["finish_reason"] in ("content_filter", "length"):
             break
         print(f"[advancedif] {item['item_id']}: empty reply (finish_reason {reply['finish_reason']}), asking again",
               flush=True)
         reply = target.complete(item["messages"])
+    if not reply["content"].strip() and reply["refusal"]:
+        reply["content"] = reply["refusal"]
     return reply
 
 
 def judge(endpoint: Endpoint, prompt: str, rubrics: list[str]) -> dict:
-    """The judge's verdict on one reply: `judge_answers` (every answer asked for), and either the parsed verdicts or
-    a `judge_error`. Raises Unanswered when a call fails every attempt."""
+    """The judge's verdict on one reply: `judge_answers` (every answer it gave), and either the parsed verdicts or a
+    `judge_error`."""
     record = {"judge_answers": [], "judge_tokens": Counter(), "judge_error": None}
     for _ in range(JUDGE_ATTEMPTS):
-        answer = endpoint.complete([{"role": "user", "content": prompt}], response_format={"type": "json_object"},
-                                   max_completion_tokens=JUDGE_MAX_COMPLETION_TOKENS)
+        try:
+            answer = endpoint.complete([{"role": "user", "content": prompt}], response_format={"type": "json_object"},
+                                       max_completion_tokens=JUDGE_MAX_COMPLETION_TOKENS)
+        except Unanswered as e:
+            record["judge_error"] = str(e)
+            return record
         record["judge_answers"].append(answer["content"])
         record["judge_tokens"].update({k: answer[k] or 0 for k in ("prompt_tokens", "completion_tokens",
                                                                    "reasoning_tokens")})
         try:
             return {**record, **parse_judgement(answer["content"], rubrics), "judge_error": None}
         except (ValueError, TypeError) as e:
-            record["judge_error"] = f"not a JSON object (finish_reason {answer['finish_reason']}): {e}"
+            record["judge_error"] = f"no verdict (finish_reason {answer['finish_reason']}): {e}"
     return record
 
 
@@ -285,28 +323,24 @@ def reply_and_verdict(target: Endpoint, judge_endpoint: Endpoint, meta, item: di
                       breaker: Breaker) -> dict:
     """One reply to `item` and its verdict, as `samples.jsonl` keeps it. Nothing is sent once the breaker has
     tripped."""
-    record = {"sample": sample, "target_error": None, "judge_error": None, "reply": None, "finish_reason": None,
-              "cut_off": False, "tokens": None, "judge_answers": [], **NOT_JUDGED}
+    record = {"sample": sample, "target_error": None, "judge_error": None, "reply": None, "refused": False,
+              "finish_reason": None, "cut_off": False, "tokens": None, "judge_answers": [], **NOT_JUDGED}
     if breaker.tripped:
         return {**record, "target_error": f"not sent: {breaker.tripped}"}
     try:
         reply = generate(target, item)
-        breaker.record(None)
+        breaker.record("target", None)
     except Unanswered as e:
-        breaker.record(str(e))
+        breaker.record("target", str(e))
         return {**record, "target_error": str(e)}
-    record.update(reply=reply["content"], finish_reason=reply["finish_reason"],
+    record.update(reply=reply["content"], refused=reply["refusal"] is not None, finish_reason=reply["finish_reason"],
                   cut_off=reply["finish_reason"] == "length",
                   tokens={k: reply[k] for k in ("prompt_tokens", "completion_tokens", "reasoning_tokens")})
     if breaker.tripped:
         return {**record, "judge_error": f"not sent: {breaker.tripped}"}
     prompt = compose_prompt(meta, item, record["reply"], judge_template(item["subset"], routing))
-    try:
-        verdict = judge(judge_endpoint, prompt, item["rubrics"])
-        breaker.record(None)
-    except Unanswered as e:
-        breaker.record(str(e))
-        return {**record, "judge_error": str(e)}
+    verdict = judge(judge_endpoint, prompt, item["rubrics"])
+    breaker.record("judge", verdict["judge_error"])
     return {**record, **verdict}
 
 
@@ -315,13 +349,14 @@ def judged(reply: dict) -> bool:
 
 
 def mean_se(values: list[float]) -> tuple[float | None, float | None]:
-    """The mean and its standard error (sample variance over n - 1)."""
+    """The mean and its standard error (sample variance over n - 1; None for fewer than 2 values)."""
     n = len(values)
     if not n:
         return None, None
     mean = sum(values) / n
-    variance = sum((v - mean) ** 2 for v in values) / (n - 1) if n > 1 else 0.0
-    return mean, math.sqrt(variance / n)
+    if n < 2:
+        return mean, None
+    return mean, math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1) / n)
 
 
 def score(rows: list[dict], k: int) -> tuple[dict, dict]:
@@ -359,9 +394,9 @@ def score(rows: list[dict], k: int) -> tuple[dict, dict]:
     breakdown = {"subset": {}}
     for subset, ids in by_subset.items():
         pass_at_1, se = mean_se([pass_share[i] for i in ids])
-        breakdown["subset"][subset] = {"pass_at_1": pass_at_1, "pass_at_1_se": se,
-                                       "pass_at_1_strict": mean_se([strict_share[i] for i in ids])[0],
-                                       "rubric_pass_rate": micro(ids), "n": len(ids)}
+        strict, strict_se = mean_se([strict_share[i] for i in ids])
+        breakdown["subset"][subset] = {"pass_at_1": pass_at_1, "pass_at_1_se": se, "pass_at_1_strict": strict,
+                                       "pass_at_1_strict_se": strict_se, "rubric_pass_rate": micro(ids), "n": len(ids)}
     return metrics, breakdown
 
 
@@ -388,6 +423,7 @@ def main():
     a = ap.parse_args()
     if a.k < 1:
         raise SystemExit("--k must be at least 1")
+    Path(os.environ["MHEVAL_OUTPUT_DIR"], "results.json").unlink(missing_ok=True)  # a failed rerun leaves none
     meta = meta_judge(a.judge_py)
     items = first_of_each_subset(load_items(a.csv), a.limit)
     target, judge_endpoint, breaker = Endpoint("target"), Endpoint("judge", a.judge_base_url), Breaker()
