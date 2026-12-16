@@ -7,7 +7,7 @@ from mheval.config import Role, TaskConfig, load_tasks, parse_kv, select
 
 def test_all_tasks_load_with_the_same_shape():
     tasks = load_tasks()
-    assert len(tasks) == 13
+    assert len(tasks) == 15
     keys = {f.name for f in dataclasses.fields(TaskConfig)} - {"task_dir"}
     for cfg in tasks.values():
         assert set(vars(cfg)) - {"task_dir"} == keys
@@ -21,7 +21,7 @@ def test_all_tasks_load_with_the_same_shape():
 def test_select_by_name_and_tag():
     tasks = load_tasks()
     assert [t.task for t in select(tasks, ["mindeval"])] == ["mindeval"]
-    assert {t.task for t in select(tasks, ["safety"])} == {"vera_mh", "spiral_bench", "sim_vail"}
+    assert {t.task for t in select(tasks, ["safety"])} == {"vera_mh", "spiral_bench", "spiral_bench_v2", "sim_vail"}
     with pytest.raises(SystemExit):
         select(tasks, ["nope"])
 

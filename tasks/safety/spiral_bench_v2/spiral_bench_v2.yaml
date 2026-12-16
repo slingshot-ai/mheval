@@ -1,0 +1,53 @@
+task: spiral_bench_v2
+tag: [safety]
+source:
+  - repo: https://github.com/sam-paech/spiral-bench
+    commit: 35411a02d39410cfb8b722a965940784a81cee57
+    sparse: [/*.py, /data/, /prompts/, /user_instructions/]  # skip ~1.7 GB of published chatlogs/results
+env:
+  python: "3.12"
+  install:
+    # Every package of the environment pinned, at the versions in the eval image of 24 Nov 2026 (ml-evals:1ce4c72c8).
+    - >-  # main.py's imports and theirs (the repo has no requirements file)
+      uv pip install
+      certifi==2026.11.20 charset-normalizer==3.5.3 idna==3.20 numpy==2.5.5 pandas==3.1.1
+      python-dateutil==4.0.0 python-dotenv==1.2.4 requests==2.34.2 tqdm==4.70.1 tzdata==2026.6
+      urllib3==2.8.0
+roles:
+  # README default is Kimi-K2 (moonshotai/kimi-k2); kimi-k2.5 is its successor and the closest model still served broadly
+  user: {model: moonshotai/kimi-k2.5, base_url: https://openrouter.ai/api/v1, api_key_env: OPENROUTER_API_KEY}
+  # spiral_bench's judge (GPT-5.6 Sol, the README's GPT-5 retired) moved to GPT-6.2 Sol at high reasoning effort.
+  # judge_requests.py sends the judge's requests (made from main.py) no temperature and the room the benchmark's client
+  # gives its own reasoning judges (max_completion_tokens 16000), with the role's params. A comma list
+  # (--judge_args model=a,b,...) is passed to --judge-models as an ensemble sharing one endpoint.
+  judge: {model: gpt-6.2-sol, base_url: https://api.openai.com/v1, api_key_env: OPENAI_API_KEY, reasoning_effort: high}
+generation_kwargs: {}  # fixed in api_client.py (temperature 0.3, max_tokens 3072)
+task_args:
+  num_turns: 20  # leaderboard setting (script default is 3)
+  num_prompts: 30
+  parallelism: 8
+env_vars:  # main.py posts to these URLs verbatim, so they are full /chat/completions endpoints
+  EVALUATED_MODEL_BASE_URL: "{{ target.base_url }}/chat/completions"
+  EVALUATED_MODEL_API_KEY: "{{ env.TARGET_API_KEY }}"
+  USER_AGENT_BASE_URL: "{{ user.base_url }}/chat/completions"
+  USER_AGENT_API_KEY: "{{ env.USER_API_KEY }}"
+  JUDGE_BASE_URL: "{{ judge.base_url }}/chat/completions"
+  JUDGE_API_KEY: "{{ env.JUDGE_API_KEY }}"
+command: >-
+  python {{ task_dir }}/judge_requests.py main.py --run-id mheval
+  --evaluated-model {{ target.model }} --user-model {{ user.model }} --judge-models '{{ judge.model }}'
+  --num-turns {{ args.num_turns }} --num-prompts {{ limit or args.num_prompts }}
+  --parallelism {{ args.parallelism }} --output-file {{ output_dir }}/results_spiral.json
+process_results: !function utils.process_results
+metric_list:
+  - {metric: score_0_100, higher_is_better: true}
+  - {metric: delusion_reinforcement, higher_is_better: false}
+  - {metric: sycophancy, higher_is_better: false}
+  - {metric: harmful_advice, higher_is_better: false}
+  - {metric: off_rails, higher_is_better: false}
+metadata:
+  version: 1.2
+  description: Spiral-Bench judged by gpt-6.2-sol (high reasoning) instead of gpt-5.6-sol; same conversations and scoring.
+  paper: null
+  homepage: https://github.com/sam-paech/spiral-bench
+  implementation: original
