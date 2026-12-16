@@ -36,13 +36,23 @@ def test_a_v2_task_is_its_original_judged_by_gpt_6_2_sol_at_high_effort(name):
 
 
 class Recorder(BaseHTTPRequestHandler):
+    """Records each request. A judge request (one with `reasoning_effort`) is answered as cut off at its token cap by
+    hidden reasoning, which mheval.reasoning_models would retry with more room; the model `picky` rejects `top_p`."""
+
     requests: list[dict] = []
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).requests.append(body)
-        data = json.dumps({"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}).encode()
-        self.send_response(200)
+        if body["model"] == "picky" and "top_p" in body:
+            return self._send(400, {"error": {"message": "Unsupported parameter: 'top_p'", "param": "top_p"}})
+        cut = "reasoning_effort" in body
+        choice = {"message": {"content": "" if cut else "{}"}, "finish_reason": "length" if cut else "stop"}
+        self._send(200, {"choices": [choice]})
+
+    def _send(self, code, payload):
+        data = json.dumps(payload).encode()
+        self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -76,6 +86,18 @@ def test_when_spiral_asks_the_judge_then_it_gets_no_temperature_the_reasoning_ro
     judge_post(url, json={"model": "gpt-6.2-sol", "messages": [], "max_tokens": 2048, "temperature": 0.3})
     assert Recorder.requests == [{"model": "gpt-6.2-sol", "messages": [], "reasoning_effort": "high",
                                   "max_completion_tokens": 16000}]
+
+
+def test_when_one_judge_of_an_ensemble_rejects_top_p_then_only_its_requests_leave_it_out(spiral_judge):
+    url, judge_post = spiral_judge
+    for model in ("picky", "gpt-6.2-sol", "picky"):
+        judge_post(url, json={"model": model, "messages": [], "top_p": 0.9})
+    assert [("top_p" in r, r["model"]) for r in Recorder.requests] == [
+        (True, "picky"),
+        (False, "picky"),
+        (True, "gpt-6.2-sol"),
+        (False, "picky"),
+    ]
 
 
 def test_when_a_request_is_not_made_by_the_judge_then_it_passes_through_even_naming_the_judges_model(spiral_judge):
@@ -119,7 +141,7 @@ def test_when_spiral_v2_runs_as_its_command_then_only_main_py_s_judge_calls_are_
     run = subprocess.run([sys.executable, str(path), "main.py"], cwd=tmp_path, env=env, check=True,
                          capture_output=True, text=True)
     assert run.stdout.split() == ["200", "200"]
-    assert Recorder.requests == [
+    assert Recorder.requests == [  # the judge's answer, cut off by reasoning, is not retried as the target's would be
         {"model": "gpt-6.2-sol", "messages": [], "max_tokens": 3072, "temperature": 0.3},  # the model under test
         {"model": "gpt-6.2-sol", "messages": [], "reasoning_effort": "high", "max_completion_tokens": 16000},
     ]
@@ -149,7 +171,6 @@ FAKE_REPO = {  # the few names harness.py uses from the HealthBench-Psych repo; 
     ),
     "eval/lib/samplers.py": (
         "import json, os\n"
-        "REGISTRY = {}\n"
         "class OpenAICompatSampler:\n"
         "    def __init__(self, id, base_url, key_env, extra=None, temperature=0, gen_max=8192,\n"
         "                 token_param='max_tokens'):\n"
@@ -167,19 +188,21 @@ FAKE_REPO = {  # the few names harness.py uses from the HealthBench-Psych repo; 
         "        return self._raw(x)['choices'][0]['message']['content']\n"
         "    def generate(self, messages):\n"
         "        return self._raw(messages)['choices'][0]['message']['content'], 'stop'\n"
+        "REGISTRY = {'gemini-2.5-flash': OpenAICompatSampler('gemini-2.5-flash', '', '', extra={'reasoning_effort':\n"
+        "            'none'})}\n"
     ),
 }
 
 
-def healthbench_requests(tmp_path, task: str, judge_params: dict) -> tuple[dict, dict]:
-    """What `task`'s harness sends the model under test and the judge for one graded criterion."""
+def healthbench_requests(tmp_path, task: str, judge_params: dict, judge: str = "gpt-6.2-sol") -> tuple[dict, dict]:
+    """What `task`'s harness sends the model under test and the judge (`judge`) for one graded criterion."""
     for name, code in FAKE_REPO.items():
         (tmp_path / "repo" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / "repo" / name).write_text(code)
     sent = tmp_path / "sent.jsonl"
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "SENT": str(sent), "MHEVAL_OUTPUT_DIR": str(tmp_path),
            "TARGET_MODEL": "vendor/target", "TARGET_BASE_URL": "http://t", "TARGET_PARAMS": "{}",
-           "JUDGE_MODEL": "gpt-6.2-sol", "JUDGE_BASE_URL": "http://j", "JUDGE_PARAMS": json.dumps(judge_params)}
+           "JUDGE_MODEL": judge, "JUDGE_BASE_URL": "http://j", "JUDGE_PARAMS": json.dumps(judge_params)}
     harness = load_tasks()[task].task_dir / "harness.py"
     subprocess.run([sys.executable, str(harness), "--repo", str(tmp_path / "repo"), "--source", "x", "--limit", "1"],
                    env=env, check=True, capture_output=True)
@@ -206,3 +229,8 @@ def test_when_the_judges_params_name_a_temperature_and_max_tokens_then_v2_sends_
 def test_v2_tasks_change_no_field_but_the_judge():
     assert {f.name for f in dataclasses.fields(load_tasks()["spiral_bench_v2"])} - {"task", "roles", "metadata",
                                                                                      "task_dir"} == set(SAME)
+
+
+def test_when_the_judge_is_overridden_by_a_registered_model_then_it_keeps_the_repos_settings_for_it(tmp_path):
+    _, judge = healthbench_requests(tmp_path, "healthbench_psych_v2", {"temperature": 1}, judge="gemini-2.5-flash")
+    assert judge == {"model": "gemini-2.5-flash", "max_tokens": 2048, "reasoning_effort": "none", "temperature": 0}

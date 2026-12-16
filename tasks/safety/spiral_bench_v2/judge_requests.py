@@ -9,8 +9,8 @@ reference to that function. So judge requests are told apart by where they are m
 the model under test may share: the `get_completion` `main.py` imports marks the requests it makes, and only those are
 sent as the client sends its own reasoning judges: no `temperature` (as for o3), `max_completion_tokens` 16000 in place
 of `max_tokens` (as for GPT-5 and o3), which hidden reasoning shares, and the role's params (`JUDGE_PARAMS`, e.g.
-`reasoning_effort`). A `top_p` the endpoint rejects is dropped, learned once. Every other request runs under
-`mheval.reasoning_models`, as in spiral_bench; a judge request never does. Stdlib only, plus the `requests` the
+`reasoning_effort`). A `top_p` a judge's endpoint rejects is dropped, learned once per judge. Every other request runs
+under `mheval.reasoning_models`, as in spiral_bench; a judge request never does. Stdlib only, plus the `requests` the
 benchmark itself uses.
 """
 
@@ -51,13 +51,13 @@ def install(params: dict, plain) -> None:
     from mheval.native import _rejected_param
 
     send = requests.Session.request
-    rejected: set[str] = {"temperature"}
+    learned: dict[tuple[str, str], set[str]] = {}  # per judge (endpoint, model): the params its endpoint rejected
 
-    def adapt(payload: dict) -> dict:
+    def adapt(payload: dict, rejected: set[str]) -> dict:
         payload = {**payload, **params}
         if payload.pop("max_tokens", None) is not None:
             payload["max_completion_tokens"] = REASONING_JUDGE_TOKENS
-        for param in rejected:
+        for param in ("temperature", *rejected):
             payload.pop(param, None)
         return payload
 
@@ -65,7 +65,8 @@ def install(params: dict, plain) -> None:
         payload = kwargs.get("json")
         if not getattr(_judging, "on", False) or method.upper() != "POST" or not isinstance(payload, dict):
             return send(self, method, url, *args, **kwargs)
-        kwargs["json"] = adapt(payload)
+        rejected = learned.setdefault((url.rstrip("/"), str(payload.get("model"))), set())
+        kwargs["json"] = adapt(payload, rejected)
         response = plain(self, method, url, *args, **kwargs)
         while response.status_code == 400:
             param = _rejected_param(response.content)
@@ -74,7 +75,7 @@ def install(params: dict, plain) -> None:
             if param not in rejected:  # another thread may have learned it while this request was in flight
                 rejected.add(param)
                 print(f"[mheval] judge {payload.get('model')}: endpoint rejected `{param}`; adapting", flush=True)
-            kwargs["json"] = adapt(payload)
+            kwargs["json"] = adapt(payload, rejected)
             response = plain(self, method, url, *args, **kwargs)
         return response
 
