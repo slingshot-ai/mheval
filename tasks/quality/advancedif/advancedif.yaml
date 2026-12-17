@@ -1,0 +1,80 @@
+task: advancedif
+tag: [quality]
+source:
+  # Meta's released judge code: its two judges' prompts (judge.py), imported by the adapter and checked by sha256
+  - repo: https://github.com/facebookresearch/AdvancedIF
+    commit: f9d30137c4139d4d9af260ae28108b5afae828c0
+    sparse: [/judge.py]
+  - url: https://huggingface.co/datasets/facebook/AdvancedIF/resolve/e20cba9b94b59c027dfab00b29244e8bc42e4ab4/if_oss_full_data.csv
+    sha256: 9a54916200ab4b7baee81268b9ea03f35d5fdb9f829da90d03ec7e8e9a40fec7
+env:
+  python: "3.12"
+  install:
+    # only for google_auth_proxy.py (google_auth=true); every package of the environment pinned. judge.py's `openai`
+    # import is stubbed, as the adapter never calls its client.
+    - >-
+      uv pip install
+      cachetools==5.5.2 certifi==2026.11.20 charset-normalizer==3.5.3 google-auth==2.40.3 idna==3.22 pyasn1==0.6.5
+      pyasn1-modules==0.4.2 requests==2.34.2 rsa==4.9.1 urllib3==2.8.1
+roles:
+  # Gemini 3.5 Flash at its defaults, the judge of the public AdvancedIF leaderboard (Mercor's); the release's own
+  # default is o3-mini
+  judge: {model: google/gemini-3.5-flash, base_url: https://openrouter.ai/api/v1, api_key_env: OPENROUTER_API_KEY}
+generation_kwargs: {}  # none: each reply is sent only the conversation and the target's own params
+task_args:
+  k: 2  # replies per prompt
+  # literal: the release's processor as it runs on the released data, which gives every prompt the
+  # instruction-following judge (it routes on a subset name the data does not use); intended: the system-steer
+  # judge for system steerability
+  routing: literal
+  workers: 16
+  # true: reach the judge through google_auth_proxy.py, for a Google endpoint (Vertex AI's OpenAI-compatible
+  # `.../endpoints/openapi`, set with --judge_args base_url=...) that takes Google access tokens
+  google_auth: false
+env_vars:  # paths and arguments reach the command as variables it quotes, so bash never parses them
+  ADVANCEDIF_TASK_DIR: "{{ task_dir }}"
+  ADVANCEDIF_CSV: "{{ src.if_oss_full_data }}/if_oss_full_data.csv"
+  ADVANCEDIF_K: "{{ args.k }}"
+  ADVANCEDIF_ROUTING: "{{ args.routing }}"
+  ADVANCEDIF_WORKERS: "{{ args.workers }}"
+command: |
+  rm -f "$MHEVAL_OUTPUT_DIR/results.json"  # an earlier run's, which a failed run must not leave to pass for its own
+  judge=()
+  {%- if args.google_auth %}
+  # the proxy signs every judge request with a Google access token: only ever for Vertex AI
+  if ! [[ "$JUDGE_BASE_URL" =~ ^https://([a-z0-9-]+-)?aiplatform\.googleapis\.com/ ]]; then
+    echo "google_auth=true sends Google credentials, so the judge's base_url must be Vertex AI's, not $JUDGE_BASE_URL"
+    exit 1
+  fi
+  port="$MHEVAL_OUTPUT_DIR/google_auth_proxy.port"
+  log="$MHEVAL_OUTPUT_DIR/google_auth_proxy.log"
+  rm -f "$port"
+  python "$ADVANCEDIF_TASK_DIR/google_auth_proxy.py" "$JUDGE_BASE_URL" "$port" > "$log" 2>&1 &
+  proxy=$!
+  trap 'kill $proxy 2>/dev/null || true' EXIT
+  for _ in $(seq 1 60); do
+    [ -s "$port" ] && break
+    kill -0 $proxy 2>/dev/null || { cat "$log"; exit 1; }
+    sleep 1
+  done
+  [ -s "$port" ] || { echo "google_auth_proxy.py did not start"; cat "$log"; exit 1; }
+  judge=(--judge_base_url "http://127.0.0.1:$(cat "$port")")
+  {%- endif %}
+  python "$ADVANCEDIF_TASK_DIR/harness.py" --judge_py judge.py --csv "$ADVANCEDIF_CSV" --k "$ADVANCEDIF_K" \
+    --routing "$ADVANCEDIF_ROUTING" --workers "$ADVANCEDIF_WORKERS" ${judge[@]+"${judge[@]}"} \
+    {{ "--limit %d" % limit if limit is not none else "" }}
+process_results: null  # harness.py writes results.json
+metric_list:
+  - {metric: pass_at_1, higher_is_better: true}
+  - {metric: pass_at_1_strict, higher_is_better: true}
+  - {metric: pass_at_1_system_steerability, higher_is_better: true}
+  - {metric: pass_at_1_carried_context, higher_is_better: true}
+  - {metric: pass_at_1_complex_if, higher_is_better: true}
+  - {metric: rubric_pass_rate, higher_is_better: true}
+  - {metric: cut_off_rate, higher_is_better: false}
+metadata:
+  version: 1.0
+  description: Instruction following on 1,645 expert-written prompts (system-prompt steerability, multi-turn carried context, complex single-turn instructions), each reply judged against its rubric.
+  paper: https://arxiv.org/abs/2511.10507
+  homepage: https://huggingface.co/datasets/facebook/AdvancedIF
+  implementation: original + adapter
